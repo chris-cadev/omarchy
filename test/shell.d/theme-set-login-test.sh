@@ -196,3 +196,56 @@ printf 'ESP_PATH=/first\nESP_PATH=/second\n' >"$test_tmp/limine-dup.conf"
 [[ $(resolve_esp_case vfat limine "$test_tmp/missing") == /boot ]] || fail "limine without config defaults ESP to /boot"
 [[ $(resolve_esp_case vfat none "$test_tmp/missing") == /boot ]] || fail "backend none without config defaults ESP to /boot"
 pass "omarchy-theme-set-login-colors resolves the ESP on both Limine and systemd-boot"
+
+# Exercise the actual ESP writer loop: two managed backends pointing at distinct
+# ESPs both receive the credential, duplicate ESPs write once, and non-FAT
+# targets are rejected without writing.
+awk '
+  /^(publish|resolve_esp|write_esp_credentials)\(\) \{/ { copying = 1 }
+  copying { print }
+  /^}/ { copying = 0 }
+' "$ROOT/bin/omarchy-theme-set-login-colors" >"$test_tmp/esp_writer.sh"
+
+run_writer() {
+  bash -c '
+    set -euo pipefail
+    source "$1"
+    SYSTEM_DIR=$2/system CREDENTIAL=loader/credentials/omarchy-splash.cred
+    colors=$(printf "background=#112233\nforeground=#aabbcc\naccent=#445566\nerror=#ff0011")
+    staged=""
+    eval "$3"
+  ' _ "$test_tmp/esp_writer.sh" "$test_tmp" "$1"
+}
+
+mkdir -p "$test_tmp/esp-limine" "$test_tmp/esp-sboot" "$test_tmp/esp-nonfat"
+printf 'ESP_PATH="%s/esp-limine"\n' "$test_tmp" >"$test_tmp/limine-multi.conf"
+run_writer '
+  eval "$(declare -f resolve_esp | sed "1s/resolve_esp/real_resolve_esp/")"
+  resolve_esp() { [[ $1 == systemd-boot ]] && echo "'"$test_tmp"'/esp-sboot" || real_resolve_esp "$@"; }
+  stat() { echo msdos; }
+  write_esp_credentials "'"$test_tmp"'/limine-multi.conf" limine systemd-boot
+' || fail "two managed backends with distinct ESPs write both"
+grep -qx 'background=#112233' "$test_tmp/esp-limine/loader/credentials/omarchy-splash.cred" ||
+  fail "limine ESP received splash credential"
+grep -qx 'background=#112233' "$test_tmp/esp-sboot/loader/credentials/omarchy-splash.cred" ||
+  fail "systemd-boot ESP received splash credential"
+
+: >"$test_tmp/write-count.log"
+run_writer '
+  resolve_esp() { echo "'"$test_tmp"'/esp-sboot"; }
+  stat() { echo msdos; }
+  publish() { echo "$1" >>"'"$test_tmp"'/write-count.log"; }
+  write_esp_credentials "'"$test_tmp"'/missing" limine systemd-boot
+' || fail "duplicate ESP paths succeed"
+[[ $(wc -l <"$test_tmp/write-count.log") -eq 1 ]] ||
+  fail "duplicate ESP paths are written only once" "$(cat "$test_tmp/write-count.log")"
+
+if writer_err=$(run_writer '
+  resolve_esp() { echo "'"$test_tmp"'/esp-nonfat"; }
+  write_esp_credentials "'"$test_tmp"'/missing" systemd-boot
+' 2>&1); then
+  fail "non-FAT ESP must be rejected"
+fi
+[[ $writer_err == *"is not mounted"* && ! -e $test_tmp/esp-nonfat/loader/credentials/omarchy-splash.cred ]] ||
+  fail "non-FAT ESP fails with not-mounted error and writes nothing" "$writer_err"
+pass "omarchy-theme-set-login-colors writes every distinct vfat ESP and rejects non-FAT targets"
